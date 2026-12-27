@@ -148,9 +148,9 @@ jobs:
             # Point those Homebrew-style prefixes at the conda-forge toolchain.
             sudo mkdir -p /usr/local/opt
             sudo rm -rf /usr/local/opt/llvm /usr/local/opt/lld /usr/local/opt/bison /usr/local/opt/openssl@3
-            sudo ln -sfn "$HOME/tools/bin" /usr/local/opt/llvm
-            sudo ln -sfn "$HOME/tools/bin" /usr/local/opt/lld
-            sudo ln -sfn "$HOME/tools/bin" /usr/local/opt/bison
+            sudo ln -sfn "$HOME/tools" /usr/local/opt/llvm
+            sudo ln -sfn "$HOME/tools" /usr/local/opt/lld
+            sudo ln -sfn "$HOME/tools" /usr/local/opt/bison
             sudo ln -sfn "$HOME/tools" /usr/local/opt/openssl@3
             # conda-forge OpenSSL dylibs carry an @rpath install name, while the
             # VerifiedRoot check links with plain -lcrypto (no LC_RPATH). Pin an
