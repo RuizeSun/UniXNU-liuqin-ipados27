@@ -28,6 +28,11 @@ void pong11_lx_irq_raise_all(void);
 void sheng_wifi_net_start(const uint8_t mac[6]);
 void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiNet.cpp");
 int nw_wifi_firmware_error(void);
+unsigned nw_wifi_next_wait_ms(unsigned maximum) __attribute__((weak_import));
+int nw_wifi_apply_ps(int enable) __attribute__((weak_import));
+void nw_wifi_set_ipv4(const uint8_t ip4[4]) __attribute__((weak_import));
+int sheng_wifi_get_ipv4(uint8_t out_ip[4]) __attribute__((weak_import));
+int sheng_display_is_blanked(void) __attribute__((weak_import));
 int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
 int sheng_modem_file_read(const char *relpath, uint8_t **out_data, size_t *out_size) __attribute__((weak_import));
 volatile int32_t native_wifi_stats[16];
@@ -139,6 +144,11 @@ bool hasSub(const char *s,const char *p) {
 }
 void log(int level,const char *s) {
  if(level<7){
+  if(s&&hasSub(s,"MHI_CB_EE_RDDM")){
+   static uint32_t rddmCount;
+   const uint32_t n=__atomic_add_fetch(&rddmCount,1u,__ATOMIC_RELAXED);
+   if(n>4&&(n%1000)!=0)return;
+  }
   IOLog("LiuqinWifi[%d]: %s\n",level,s);
   if(level<=6&&s&&!hasSub(s,"wifi: frame ")&&!hasSub(s,"wifi: beacon "))wifiLogAppend(s);
   return;
@@ -725,14 +735,82 @@ void worker(void *,wait_result_t) {
      initDeadline=0;net=true;native_wifi_stats[0]=10;
      native_wifi_stats[11]=(int32_t)((uint32_t)st.mac[0]<<16|(uint32_t)st.mac[1]<<8|st.mac[2]);
      native_wifi_stats[12]=(int32_t)((uint32_t)st.mac[3]<<16|(uint32_t)st.mac[4]<<8|st.mac[5]);
-     publishMacDT(st.mac);
+     // BUG-009: keep kEarlyMac in /chosen/mac-address-wifi0 so UDID stays stable across reboots
+     // instead of overwriting it with QCA6490's per-boot random MAC (00:03:7f:12:XX:YY).
      void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);if(!handle)goto done;
      native_wifi_net_static_init();if(OSMetaClass::postModLoad(handle)!=kIOReturnSuccess)goto done;
      sheng_wifi_net_start(st.mac);log(6,"QCA6490 station ready; starting actual scan");nw_wifi_scan(nullptr,0);
     }
    }
-   if (!busy) {
-    waitWorker(10);
+   {
+    static uint64_t blankSince;
+    static unsigned aspmMode = 99u;
+    static bool aspmActive = false;
+    static bool aspmLogged = false;
+    if (aspmMode == 99u) {
+     aspmMode = 0u;
+     PE_parse_boot_argn("wifi-aspm", &aspmMode, sizeof aspmMode);
+    }
+    auto applyAspmL1 = [&](bool enable) {
+     if (aspmActive == enable || !dbi.v || !cfg.v || !pcieCap) return;
+     const uint32_t rpCap = dbi.r(0x7c), epCap = cfg.r(pcieCap + 0x0c);
+     const bool l1Supported = (((rpCap >> 10) & 2u) != 0) && (((epCap >> 10) & 2u) != 0);
+     if (!l1Supported) return;
+     const uint16_t clkPmBit = ((epCap & (1u << 18)) != 0) ? 0x100u : 0u;
+     uint32_t rpCtl = dbi.r(0x80), epCtl = 0;
+     if (cfgRead(int(0x80000010u), 2, &epCtl) != 0) return;
+     if (enable) {
+      // PCIe spec 5.4.1.3: enable L1 on Root Port (Upstream) first, then Endpoint (Downstream).
+      dbi.w(0x80, (rpCtl & ~3u) | 2u);
+      __asm__ volatile("dsb sy" ::: "memory");
+      (void)cfgWrite(int(0x80000010u), 2, (epCtl & ~3u) | 2u | clkPmBit);
+     } else {
+      // Disable Endpoint first, then Root Port.
+      (void)cfgWrite(int(0x80000010u), 2, epCtl & ~(3u | 0x100u));
+      dbi.w(0x80, rpCtl & ~3u);
+      __asm__ volatile("dsb sy" ::: "memory");
+     }
+     aspmActive = enable;
+     if (!aspmLogged) {
+      aspmLogged = true;
+      uint32_t epAfter = 0;
+      (void)cfgRead(int(0x80000010u), 2, &epAfter);
+      IOLog("PongWifi: ASPM L1 %s (rp_lnkctl=0x%x ep_lnkctl=0x%x rp_cap=0x%x ep_cap=0x%x)\n",
+            enable ? "ON" : "OFF", dbi.r(0x80) & 0xffffu, epAfter & 0xffffu, rpCap, epCap);
+     }
+    };
+    const unsigned aspmSel = aspmMode & 3u;
+    const bool blanked = (&sheng_display_is_blanked != nullptr) && sheng_display_is_blanked() != 0;
+    if (net && aspmSel >= 2u && !aspmActive) applyAspmL1(true);
+    if (!blanked) {
+     blankSince = 0;
+     if (aspmSel == 1u && aspmActive) applyAspmL1(false);
+     if (net && &nw_wifi_apply_ps != nullptr) {
+      int r = nw_wifi_apply_ps(0);
+      native_wifi_stats[13] = (r == 0) ? 0 : r;
+     }
+    } else {
+     if (!blankSince) blankSince = now();
+     if (net && st.state == NW_STA_UP && (now() - blankSince) >= 2000 && &nw_wifi_apply_ps != nullptr) {
+      if (&nw_wifi_set_ipv4 != nullptr && &sheng_wifi_get_ipv4 != nullptr) {
+       uint8_t ip4[4] = {};
+       if (sheng_wifi_get_ipv4(ip4) == 0) nw_wifi_set_ipv4(ip4);
+      }
+      int r = nw_wifi_apply_ps(1);
+      native_wifi_stats[13] = (r == 0) ? 1 : r;
+      if (aspmSel == 1u && !aspmActive) applyAspmL1(true);
+     }
+    }
+   }
+   if (busy < 0) {
+    waitWorker(1000);
+    sliceStarted = now();
+   } else if (!busy) {
+    const bool blanked = (&sheng_display_is_blanked != nullptr) && sheng_display_is_blanked() != 0;
+    const unsigned maxWait = blanked ? 1000u : 250u;
+    unsigned waitMs = (&nw_wifi_next_wait_ms != nullptr) ? nw_wifi_next_wait_ms(maxWait) : (blanked ? 250u : 50u);
+    if (waitMs < 10u) waitMs = 10u;
+    waitWorker(waitMs);
     sliceStarted = now();
    } else if (now() - sliceStarted >= 4) {
     thread_yield_to_preemption();

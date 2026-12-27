@@ -10,6 +10,7 @@
 #include <kern/thread.h>
 #include <kern/task.h>
 #include <libkern/c++/OSSharedPtr.h>
+#include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 #include "PongAdrenoGmu.h"
@@ -31,6 +32,7 @@ extern volatile uint32_t native_gpu_dcvs[15];
 extern volatile uint8_t native_thermal_cap[2] __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_io_coherent, native_adreno_owned_coherent;
 }
 
 namespace {
@@ -50,6 +52,9 @@ static Mapping windows[PongGpuWindowCount], gcc, rsc, db;
 static Memory cache, dummy, hfi, logmem, tables;
 static PongClockState clocks;
 static PongGpuGmuDevice gmu;
+static IOLock *gmu_oob_lock = nullptr;
+static bool gmu_ifpc_enabled = false;
+static bool gmu_oob_released = false;
 static PongAdrenoSmmuSession context;
 static ArmSmmu4KConfig table_config;
 static ArmSmmu4KResult table_result;
@@ -631,8 +636,35 @@ static void run(void *, wait_result_t)
         native_adreno_io_coherent = io_coh ? 1u : 0u;
         native_adreno_owned_coherent = owned_coh ? 1u : 0u;
         record("GPU IO-coherence", 0, native_adreno_io_coherent, native_adreno_owned_coherent);
+        unsigned gpu_ifpc = 0;
+        PE_parse_boot_argn("gpu-ifpc", &gpu_ifpc, sizeof(gpu_ifpc));
+        if (gpu_ifpc) {
+            uint32_t fw_err = 0;
+            const auto is = PongAdrenoGmuEnableIfpc(&gmu, &fw_err);
+            if (is == PongGpuSuccess) {
+                gmu_ifpc_enabled = true;
+                IOLog("liuqin gpu ifpc: HFI_FEATURE_IFPC enabled (hyst=0x1680)\n");
+            } else {
+                IOLog("liuqin gpu ifpc: HFI_FEATURE_IFPC rejected status=%u fw_err=0x%x\n", unsigned(is), fw_err);
+            }
+        }
         native_liuqin_gpu_stats[0] = 9;
     }
+}
+
+extern "C" void liuqin_gpu_display_notify(bool off)
+{
+    if (off || !gmu_ifpc_enabled || !gmu_oob_lock) return;
+    IOLockLock(gmu_oob_lock);
+    if (gmu_oob_released) {
+        const auto as = PongAdrenoGmuAcquireOob(&gmu);
+        if (as == PongGpuSuccess) {
+            gmu_oob_released = false;
+        } else {
+            IOLog("liuqin gpu ifpc: wake OOB acquire failed status=%u\n", unsigned(as));
+        }
+    }
+    IOLockUnlock(gmu_oob_lock);
 }
 
 static uint64_t gmu_busy_ticks()
@@ -676,6 +708,8 @@ static void gpu_dcvs_loop(void *, wait_result_t)
     nanoseconds_to_absolutetime(50000000ull, &wake_abs);
 
     unsigned cur = PongAdrenoPowerLevelCount; // started at top (level 13 = 900 MHz)
+    unsigned cur_bus = PongAdrenoPowerLevels[0].bus;
+    bool last_screen_off = false;
     native_gpu_dcvs[0] = 1;
     native_gpu_dcvs[1] = cur;
 
@@ -684,11 +718,11 @@ static void gpu_dcvs_loop(void *, wait_result_t)
     uint64_t idle_since = last_t, touch_end = 0, wake_end = 0;
     uint64_t run_ns = 0, win_busy = 0, win_ns = 0;
     uint32_t touches = (&native_hid_input_events != nullptr) ? native_hid_input_events[6] : 0;
-    unsigned down = 0, hold = 0;
-    bool idle = false;
+    unsigned down = 0, hold = 0, sleep_idle_ticks = 0;
+    bool idle = false, logged_gx_off = false;
 
     for (;;) {
-        IOSleep(16);
+        IOSleep(last_screen_off ? 100 : 16);
         const uint64_t busy = gmu_busy_ticks();
         const uint64_t t = mach_absolute_time();
         uint64_t ns = 0;
@@ -705,9 +739,21 @@ static void gpu_dcvs_loop(void *, wait_result_t)
         const bool screen_off = (&native_backlight_stats != nullptr) &&
                                 (native_backlight_stats[0] >= 3) &&
                                 (native_backlight_stats[2] == 0);
+        last_screen_off = screen_off;
+        if (!screen_off && gmu_ifpc_enabled && gmu_oob_lock) {
+            IOLockLock(gmu_oob_lock);
+            if (gmu_oob_released) {
+                if (PongAdrenoGmuAcquireOob(&gmu) == PongGpuSuccess) gmu_oob_released = false;
+            }
+            IOLockUnlock(gmu_oob_lock);
+            sleep_idle_ticks = 0;
+            logged_gx_off = false;
+        }
+        const bool oob_off = gmu_oob_released;
         const uint32_t cur_mhz = PongAdrenoPowerLevels[PongAdrenoPowerLevelCount - cur].hz / 1000000u;
-        const bool active = (busy_ns * 100ull >= ns) ||
-                            (rd(windows[PongGpuCore], 0x2018u) != rd(windows[PongGpuCore], 0x201cu));
+        const bool active = oob_off ? (busy_ns * 100ull >= ns)
+                                    : ((busy_ns * 100ull >= ns) ||
+                                       (rd(windows[PongGpuCore], 0x2018u) != rd(windows[PongGpuCore], 0x201cu)));
 
         unsigned want = cur;
         if (screen_off) {
@@ -765,11 +811,12 @@ static void gpu_dcvs_loop(void *, wait_result_t)
             const unsigned top = PongAdrenoPowerLevelCount - (cap * (PongAdrenoPowerLevelCount - 1u) + 10u) / 20u;
             if (want > top) want = top;
         }
-        if (want != cur) {
-            const unsigned bus = PongAdrenoPowerLevels[PongAdrenoPowerLevelCount - want].bus;
-            if (PongAdrenoGmuVotePerfLevel(&gmu, want, bus) == PongGpuSuccess) {
+        const unsigned want_bus = screen_off ? 0u : PongAdrenoPowerLevels[PongAdrenoPowerLevelCount - want].bus;
+        if (want != cur || want_bus != cur_bus) {
+            if (PongAdrenoGmuVotePerfLevel(&gmu, want, want_bus) == PongGpuSuccess) {
                 hold = (want > cur) ? 1u : 0u;
                 cur = want;
+                cur_bus = want_bus;
                 native_gpu_dcvs[1] = cur;
                 native_gpu_dcvs[2] = native_gpu_dcvs[2] + 1;
                 native_liuqin_gpu_stats[4] = PongAdrenoPowerLevels[PongAdrenoPowerLevelCount - cur].hz / 1000000u;
@@ -783,11 +830,36 @@ static void gpu_dcvs_loop(void *, wait_result_t)
             win_busy = 0;
             win_ns = 0;
         }
+        if (screen_off && gmu_ifpc_enabled && gmu_oob_lock) {
+            if (!gmu_oob_released) {
+                if (!active && cur == 1 && cur_bus == 0) {
+                    if (++sleep_idle_ticks >= 5) {
+                        IOLockLock(gmu_oob_lock);
+                        const bool still_off = (&native_backlight_stats != nullptr) &&
+                                               (native_backlight_stats[0] >= 3) &&
+                                               (native_backlight_stats[2] == 0);
+                        if (still_off && !gmu_oob_released && PongAdrenoGmuReleaseOob(&gmu) == PongGpuSuccess) {
+                            gmu_oob_released = true;
+                        }
+                        IOLockUnlock(gmu_oob_lock);
+                    }
+                } else {
+                    sleep_idle_ticks = 0;
+                }
+            } else if (!logged_gx_off) {
+                const uint32_t gx = rd(windows[PongGpuClock], 0x905cu);
+                if ((gx & (1u << 31)) == 0) {
+                    logged_gx_off = true;
+                    IOLog("liuqin gpu ifpc: GX_GDSC collapsed OFF (0x%08x)\n", gx);
+                }
+            }
+        }
     }
 }
 
 static void start_gpu_dcvs()
 {
+    if (!gmu_oob_lock) gmu_oob_lock = IOLockAlloc();
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("gpu-dcvs", &enabled, sizeof(enabled)) || !enabled) return;
     thread_t t = THREAD_NULL;

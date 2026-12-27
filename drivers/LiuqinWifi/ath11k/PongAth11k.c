@@ -11,6 +11,7 @@
 #include <net/mac80211.h>
 #include "core.h"
 #include "debug.h"
+#include "wmi.h"
 #include <linux/mhi.h>
 
 int pong_ath11k_pci_init(void);
@@ -138,6 +139,147 @@ int nw_wifi_step(void)
     if (frames != nw_wifi_stats.frames) rx_flush();
     return frames != nw_wifi_stats.frames || nw_sta_tx_pending() || lx_next_wait_ms(1000) == 0;
 }
+unsigned nw_wifi_next_wait_ms(unsigned maximum)
+{
+    if (!running || firmware_error) return maximum;
+    unsigned wait = lx_next_wait_ms(maximum);
+    return wait > maximum ? maximum : wait;
+}
+
+static int applied_sta_ps = -1;
+static bool applied_hw_filter;
+static bool applied_arp_offload;
+static uint8_t host_ipv4[4];
+static bool host_ipv4_valid;
+
+void nw_wifi_set_ipv4(const uint8_t ip4[4])
+{
+    if (!ip4 || (ip4[0] == 0 && ip4[1] == 0 && ip4[2] == 0 && ip4[3] == 0)) {
+        host_ipv4_valid = false;
+        memset(host_ipv4, 0, sizeof(host_ipv4));
+        return;
+    }
+    memcpy(host_ipv4, ip4, 4);
+    host_ipv4_valid = true;
+}
+int nw_wifi_apply_ps(int enable)
+{
+    if (!running || firmware_error) return 0;
+    struct ieee80211_hw *hw = nw_wifi_hw();
+    if (!hw || !hw->priv) return 0;
+    struct ath11k *ar = hw->priv;
+    if (!ar->ab || !ar->ab->hw_params.supports_sta_ps ||
+        !test_bit(ATH11K_FLAG_REGISTERED, &ar->ab->dev_flags))
+        return 0;
+    const int want = enable ? 1 : 0;
+    struct ath11k_vif *arvif = NULL;
+    bool any_assoc = false;
+    int last_ret = 0;
+    mutex_lock(&ar->conf_mutex);
+    list_for_each_entry(arvif, &ar->arvifs, list) {
+        if (!arvif->vif || arvif->vif->type != NL80211_IFTYPE_STATION)
+            continue;
+        if (!arvif->is_started || !arvif->vif->cfg.assoc)
+            continue;
+        any_assoc = true;
+        if (applied_sta_ps == want && arvif->ps == (bool)want)
+            continue;
+        if (want) {
+            int r = ath11k_wmi_set_sta_ps_param(ar, arvif->vdev_id,
+                                                WMI_STA_PS_PARAM_INACTIVITY_TIME, 100);
+            if (r) {
+                lx_log(4, "ath11k: sta ps inactivity_time failed vdev=%u ret=%d",
+                       arvif->vdev_id, r);
+                last_ret = r;
+                continue;
+            }
+        }
+        enum wmi_sta_ps_mode mode = want ? WMI_STA_PS_MODE_ENABLED : WMI_STA_PS_MODE_DISABLED;
+        int r = ath11k_wmi_pdev_set_ps_mode(ar, arvif->vdev_id, mode);
+        if (r) {
+            lx_log(4, "ath11k: sta ps %s failed vdev=%u ret=%d",
+                   want ? "enable" : "disable", arvif->vdev_id, r);
+            last_ret = r;
+        } else {
+            arvif->ps = (bool)want;
+            applied_sta_ps = want;
+            lx_log(6, "ath11k: sta ps %s vdev=%u", want ? "enabled" : "disabled", arvif->vdev_id);
+            static bool logged_wow_caps;
+            const bool has_ka = test_bit(WMI_TLV_SERVICE_STA_KEEP_ALIVE, ar->ab->wmi_ab.svc_map);
+            if (!logged_wow_caps) {
+                logged_wow_caps = true;
+                lx_log(6, "ath11k: fw sleep caps wow=%d arpns=%d gtk=%d ka=%d",
+                       test_bit(WMI_TLV_SERVICE_WOW, ar->ab->wmi_ab.svc_map) ? 1 : 0,
+                       test_bit(WMI_TLV_SERVICE_ARPNS_OFFLOAD, ar->ab->wmi_ab.svc_map) ? 1 : 0,
+                       test_bit(WMI_TLV_SERVICE_GTK_OFFLOAD, ar->ab->wmi_ab.svc_map) ? 1 : 0,
+                       has_ka ? 1 : 0);
+            }
+            if (has_ka) {
+                struct wmi_sta_keepalive_arg ka = {0};
+                ka.vdev_id = arvif->vdev_id;
+                ka.enabled = 1;
+                ka.method = WMI_STA_KEEPALIVE_METHOD_NULL_FRAME;
+                ka.interval = want ? WMI_STA_KEEPALIVE_INTERVAL_DEFAULT
+                                   : WMI_STA_KEEPALIVE_INTERVAL_DISABLE;
+                int kr = ath11k_wmi_sta_keepalive(ar, &ka);
+                if (kr) {
+                    lx_log(4, "ath11k: sta keepalive %s failed vdev=%u ret=%d",
+                           want ? "enable" : "disable", arvif->vdev_id, kr);
+                } else {
+                    lx_log(6, "ath11k: sta keepalive %s vdev=%u interval=%u",
+                           want ? "enabled" : "disabled", arvif->vdev_id, ka.interval);
+                }
+            }
+            /* Step 2A: Hardware Data Filter (drop noisy LAN multicast/non-ARP broadcast during screen-off) */
+            if (want || applied_hw_filter) {
+                const u32 filter_bm = want ? (WMI_HW_DATA_FILTER_DROP_NON_ARP_BC |
+                                              WMI_HW_DATA_FILTER_DROP_NON_ICMPV6_MC) : 0u;
+                int fr = ath11k_wmi_hw_data_filter_cmd(ar, arvif->vdev_id, filter_bm, want ? true : false);
+                if (fr) {
+                    lx_log(4, "ath11k: hw filter %s failed vdev=%u ret=%d",
+                           want ? "enable" : "disable", arvif->vdev_id, fr);
+                } else {
+                    applied_hw_filter = (want != 0);
+                    lx_log(6, "ath11k: hw filter %s vdev=%u bitmap=0x%x",
+                           want ? "enabled" : "disabled", arvif->vdev_id, filter_bm);
+                }
+            }
+            /* Step 2B: Firmware ARP Offload (QCA6490 answers ARP requests autonomously without waking AP) */
+            if (test_bit(WMI_TLV_SERVICE_ARPNS_OFFLOAD, ar->ab->wmi_ab.svc_map)) {
+                if (want) {
+                    if (host_ipv4_valid) {
+                        memset(&arvif->arp_ns_offload, 0, sizeof(arvif->arp_ns_offload));
+                        memcpy(arvif->arp_ns_offload.ipv4_addr[0], host_ipv4, 4);
+                        arvif->arp_ns_offload.ipv4_count = 1;
+                        memcpy(arvif->arp_ns_offload.mac_addr, ar->mac_addr, ETH_ALEN);
+                        int ar_ret = ath11k_wmi_arp_ns_offload(ar, arvif, true);
+                        if (ar_ret) {
+                            lx_log(4, "ath11k: arp offload enable failed vdev=%u ret=%d",
+                                   arvif->vdev_id, ar_ret);
+                        } else {
+                            applied_arp_offload = true;
+                            lx_log(6, "ath11k: arp offload enabled vdev=%u ip=%u.%u.%u.%u",
+                                   arvif->vdev_id, host_ipv4[0], host_ipv4[1], host_ipv4[2], host_ipv4[3]);
+                        }
+                    }
+                } else if (applied_arp_offload) {
+                    int ar_ret = ath11k_wmi_arp_ns_offload(ar, arvif, false);
+                    applied_arp_offload = false;
+                    if (ar_ret) {
+                        lx_log(4, "ath11k: arp offload disable failed vdev=%u ret=%d",
+                               arvif->vdev_id, ar_ret);
+                    } else {
+                        lx_log(6, "ath11k: arp offload disabled vdev=%u", arvif->vdev_id);
+                    }
+                }
+            }
+        }
+    }
+    mutex_unlock(&ar->conf_mutex);
+    if (!any_assoc) applied_sta_ps = -1;
+    return last_ret;
+}
+
 void nw_wifi_stop(void)
 {
     if (!running) return;

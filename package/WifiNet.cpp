@@ -56,6 +56,7 @@ extern "C" ifnet_t sheng_ethernet_ifnet(void);
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size);
 extern "C" void sheng_wifi_wake(void);   // WifiProbe.cpp: the WiFi thread sends the queued frame now
+extern "C" int sheng_display_is_blanked(void) __attribute__((weak_import));
 
 #define SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -82,8 +83,8 @@ enum {
   kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10, kScanResult = 11,
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
-  kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254,
-  kAbortScan = 382,
+  kRadioInfo = 54, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
+  kAbortScan = 382, kFilterMonitorEvents = 564,
 };
 // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
 // for the scan-done event.
@@ -159,6 +160,13 @@ unsigned gScanCursor, gScanning;
 // When the channels were last scanned on the air and since when the link is up (WifiScanPolicy.h), in ms of the clock that counts sleep.
 sheng_wifi_air gAir;
 uint64_t gLinkUpMs;
+uint64_t gLastPsScanMs;
+volatile uint32_t gPowerSaveMode;   // Apple80211 kPowerSave setting (0 off, 1 fast PS, 2 max PS)
+uint32_t effective_power_save() {
+  const uint32_t mode = __atomic_load_n(&gPowerSaveMode, __ATOMIC_ACQUIRE);
+  if (mode != 0u) return mode;
+  return (&sheng_display_is_blanked != nullptr && sheng_display_is_blanked() != 0) ? 2u : 0u;
+}
 uint64_t continuous_ms() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_continuous_time(), &ns); return ns / 1000000; }
 bool gUserJoin;  // the wireless daemon joined, left or switched the radio itself: the unattended test join steps aside
 uint32_t gLogged[256 / 32];
@@ -430,6 +438,20 @@ void note_packet(void *context, size_t length, nw_packet_reader reader, bool out
     uint8_t frame[2000]; if (!reader(context, 0, frame, length)) note_frame(frame, length, out);
   } else note_frame(header, peek, out);
 }
+bool is_bpf_control_frame(const uint8_t *e, size_t n) {
+  if (n < 14) return false;
+  const unsigned type = e[12] << 8 | e[13];
+  if (type == 0x0806) return true;   // ARP (configd arp_client / service_resolve_router)
+  if (type == 0x0800 && n >= 42 && e[23] == 17) {
+    const unsigned ihl = (e[14] & 15) * 4;
+    if (ihl >= 20 && n >= 14 + ihl + 8) {
+      const uint8_t *udp = e + 14 + ihl;
+      const unsigned sp = udp[0] << 8 | udp[1], dp = udp[2] << 8 | udp[3];
+      if ((sp == 67 || sp == 68) && (dp == 67 || dp == 68)) return true;   // DHCP (bootp_client)
+    }
+  }
+  return false;
+}
 void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
 #if SHENG_WIFI_ETHERNET
   if (!gIf) gIf = sheng_ethernet_ifnet();
@@ -465,6 +487,9 @@ void on_rx_packet(void *context, size_t length, nw_packet_reader reader) {
   note_frame(frame, held, false);
   if (gRxProfile) note_order(frame, held);
   mbuf_pkthdr_setlen(m, length); mbuf_pkthdr_setrcvif(m, gIf);
+#if !SHENG_WIFI_ETHERNET
+  if (!mbuf_next(m) && is_bpf_control_frame(frame, held)) bpf_tap_in(gIf, DLT_EN10MB, m, nullptr, 0);
+#endif
   mbuf_pkthdr_setheader(m, mbuf_data(m)); mbuf_adj(m, 14);   // the stack wants the Ethernet header apart from the payload
   mbuf_setnextpkt(m, nullptr);
   if (gRxTail) mbuf_setnextpkt(gRxTail, m); else gRxHead = m;
@@ -595,7 +620,15 @@ int apple80211(bool set, apple80211req &rq) {
   uint32_t *w = reinterpret_cast<uint32_t *>(out.raw);
   if (set) {
     switch (type) {
-    case kPower: { uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT; gUserJoin = true; gPower = in[2] != 0; log(6, "wifi-net: power set %u", in[2]); if (!gPower) disconnect_user(); nw_wifi_power(gPower); sheng_wifi_wake(); post_event(kEvPowerChanged, nullptr, 0); return 0; }
+    case kPower: {
+      uint32_t in[6]; if (copy_in(rq, in, sizeof in)) return EFAULT;
+      gUserJoin = true; gPower = in[2] != 0;
+      log(6, "wifi-net: power set %u (soft)", in[2]);
+      if (!gPower) disconnect_user();
+      else { gLinkSuppressed = false; sheng_wifi_wake(); }
+      post_event(kEvPowerChanged, nullptr, 0);
+      return 0;
+    }
     case kScanReq: case kScanReqMultiple: {
       if (!gPower) return ENETDOWN;
       if (gLinkSuppressed) {
@@ -639,7 +672,9 @@ int apple80211(bool set, apple80211req &rq) {
       const uint64_t now = continuous_ms();
       if (st.state != NW_STA_UP) gLinkUpMs = 0; else if (!gLinkUpMs) gLinkUpMs = now;
       const sheng_wifi_link link = st.state == NW_STA_UP ? ShengWifiLinkUp : st.state >= NW_STA_AUTH ? ShengWifiLinkJoining : ShengWifiLinkNone;
-      if (!sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, fresh > 0, mhz, frequencies, now)) {
+      const bool psThrottle = link == ShengWifiLinkUp && fresh > 0 && effective_power_save() != 0u &&
+                              gLastPsScanMs != 0u && now >= gLastPsScanMs && (now - gLastPsScanMs) < 60000u;
+      if (psThrottle || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, fresh > 0, mhz, frequencies, now)) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
         gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
@@ -649,7 +684,10 @@ int apple80211(bool set, apple80211req &rq) {
       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
                                             frequencies ? mhz : nullptr, frequencies);
       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
-      if (!merged) sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
+      if (!merged) {
+        sheng_wifi_air_mark(&gAir, mhz, frequencies, now);
+        gLastPsScanMs = now;
+      }
       sheng_wifi_wake(); return 0; }
     case kAssociate: {
       assoc_parameters a{};
@@ -687,8 +725,25 @@ int apple80211(bool set, apple80211req &rq) {
       memset(pass, 0, sizeof pass); memset(&a, 0, sizeof a);
       return r ? EINVAL : 0; }
     case kDisassociate: case kDeauth: log(6, "wifi-net: leave"); disconnect_user(); return 0;
-    case kScanCacheClear: case kLocale: case kCountryCode: case kPowerSave: case kAuthType: case kCipherKey: return 0;
+    case kPowerSave: {
+      uint32_t mode = 0;
+      if (rq.req_len >= 8 && rq.req_data) {
+        uint32_t v[2] = {};
+        if (copy_in(rq, v, sizeof v)) return EFAULT;
+        mode = v[1];
+      } else if (rq.req_len >= 4 && rq.req_data) {
+        if (copy_in(rq, &mode, sizeof mode)) return EFAULT;
+      } else {
+        mode = static_cast<uint32_t>(rq.req_val);
+      }
+      if (mode > 2u) return EINVAL;
+      __atomic_store_n(&gPowerSaveMode, mode, __ATOMIC_RELEASE);
+      log(6, "wifi-net: powersave set %u", mode);
+      return 0;
+    }
+    case kScanCacheClear: case kLocale: case kCountryCode: case kAuthType: case kCipherKey: return 0;
     case kAbortScan: return 0;   // accepted; a running scan still runs to its end (seconds) and reports it
+    case kFilterMonitorEvents: return 0;   // accepted so WiFiDeviceScheduleWithQueue creates dynamicStoreRef (fixes 60s PrimaryTimeout drop)
     default: return EOPNOTSUPP;
     }
   }
@@ -697,7 +752,7 @@ int apple80211(bool set, apple80211req &rq) {
   case kState: return answer_value(rq, static_cast<uint32_t>(gPower ? map_state(st.state) : 0));
   case kOpMode: return answer_value(rq, 1);   // station
   case kAuthType: w[0] = 1; w[1] = 1; w[2] = gKeyed ? 0x10 : 0; w[3] = 0; return copy_out(rq, w, 16);   // {version, lower: open system, upper: WPA2 personal, extension}
-  case kPowerSave: return answer_value(rq, 0);
+  case kPowerSave: return answer_value(rq, __atomic_load_n(&gPowerSaveMode, __ATOMIC_ACQUIRE));
   case kCardCaps: sheng_wifi_caps_fill(out.raw); return answer_bytes(rq, out.raw, SHENG_WIFI_CAPS_BYTES);   // WifiScan.h
   case kPhyMode: w[0] = 1; w[1] = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80; w[2] = st.state == NW_STA_UP ? (st.freq_mhz >= 5000 ? 0x80 : 0x10) : 0; return copy_out(rq, w, 12);
   case kSsid: if (st.state < NW_STA_ASSOC) return ENOENT; return answer_bytes(rq, st.ssid, st.ssid_len);
@@ -707,6 +762,9 @@ int apple80211(bool set, apple80211req &rq) {
     if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
     const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
     w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) w[i] = v; return copy_out(rq, w, 13 * 4); }
+  case kRssiBounds: {   // {version, min, max, threshold} in dBm (required by 24A446 CoreWiFi auto-join)
+    const int32_t b[4] = { 1, -127, 0, -80 };
+    return copy_out(rq, b, sizeof b); }
   case kRate: return answer_value(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10 : 0);
   case kTxPower: return answer_value(rq, 15);
   case kDriverVersion: case kHardwareVersion: { const char *v = type == kDriverVersion ? "nativewifi 1" : "QCA6490"; strlcpy(reinterpret_cast<char *>(out.raw), v, 256); return copy_out(rq, out.raw, 256); }
@@ -1088,4 +1146,23 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   log(6, "wifi-net: en0 is up, hardware address %02x:%02x:%02x:%02x:%02x:%02x, capabilities 0x%x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
       ifnet_capabilities_enabled(ifp));
 #endif
+}
+
+extern "C" int sheng_wifi_get_ipv4(uint8_t out_ip[4]) {
+  if (!gIf || !out_ip) return -1;
+  ifaddr_t *addrs = nullptr;
+  if (ifnet_get_address_list_family(gIf, &addrs, AF_INET) != 0 || !addrs) return -1;
+  int found = -1;
+  for (size_t i = 0; addrs[i] != nullptr; ++i) {
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof sin);
+    if (ifaddr_address(addrs[i], reinterpret_cast<struct sockaddr *>(&sin), sizeof sin) == 0 &&
+        sin.sin_family == AF_INET && sin.sin_addr.s_addr != 0) {
+      memcpy(out_ip, &sin.sin_addr.s_addr, 4);
+      found = 0;
+      break;
+    }
+  }
+  ifnet_free_address_list(addrs);
+  return found;
 }
