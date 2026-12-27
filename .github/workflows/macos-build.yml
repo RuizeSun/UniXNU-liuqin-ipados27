@@ -127,13 +127,31 @@ jobs:
 
       - name: Install host tools
         run: |
-          brew install llvm lld mtools dtc nasm glslang bison shaderc spirv-tools blacktop/tap/ipsw
-          echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
-          echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
-          if ! command -v unifdef >/dev/null; then
-            brew install unifdef
-            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          if [ "$(uname -m)" = "x86_64" ]; then
+            # Intel macOS: Homebrew no longer ships bottles for Intel, so brew would
+            # build llvm & friends from source (hours). Use prebuilt osx-64 binaries
+            # from conda-forge instead, plus the official ipsw release tarball.
+            mkdir -p "$HOME/tools" "$RUNNER_TEMP/ipsw-extract"
+            curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$HOME" bin/micromamba
+            "$HOME/bin/micromamba" create -y -p "$HOME/tools" -c conda-forge \
+              llvm clang clangxx lld dtc nasm glslang bison shaderc spirv-tools unifdef
+            echo "$HOME/tools/bin" >> "$GITHUB_PATH"
+            curl -fsSL -o "$RUNNER_TEMP/ipsw.tar.gz" \
+              https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz
+            tar -xzf "$RUNNER_TEMP/ipsw.tar.gz" -C "$RUNNER_TEMP/ipsw-extract"
+            IPSW_BIN=$(find "$RUNNER_TEMP/ipsw-extract" -type f -name ipsw | head -1)
+            install -m 0755 "$IPSW_BIN" "$HOME/tools/bin/ipsw"
+            brew install mtools
+            echo "$(brew --prefix mtools)/bin" >> "$GITHUB_PATH"
+          else
+            brew install llvm lld mtools dtc nasm glslang bison shaderc spirv-tools blacktop/tap/ipsw
+            echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
+            echo "$(brew --prefix lld)/bin" >> "$GITHUB_PATH"
+            echo "$(brew --prefix bison)/bin" >> "$GITHUB_PATH"
+            if ! command -v unifdef >/dev/null; then
+              brew install unifdef
+              echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+            fi
           fi
 
       - name: Restore cached Turnip/Metal/AppSync runtime
