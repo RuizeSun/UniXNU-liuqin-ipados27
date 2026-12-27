@@ -327,7 +327,13 @@ jobs:
         id: package
         if: ${{ inputs.steps == 'full' || inputs.steps == '' }}
         working-directory: UniXNU
-        run: ./unixnu build package -D ../device
+        run: |
+          # Xcode 26.3 Apple Clang turns BaseTools GenFw's set-but-unused global
+          # (Elf32Convert.c mPhdrBase) into an error via EDK2's -Werror. Relax only
+          # that warning in the EDK2 header.makefile before building BaseTools.
+          HDR=$(find . -path '*BaseTools/Source/C/Makefiles/header.makefile' -print -quit)
+          if [ -n "$HDR" ]; then sed -i '' 's/-Wall -Werror /-Wall -Werror -Wno-unused-but-set-global /' "$HDR"; fi
+          ./unixnu build package -D ../device
 
       - name: Build liuqinPkg UEFI firmware (SILICIUM_UEFI.fd)
         id: firmware
