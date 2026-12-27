@@ -134,7 +134,7 @@ jobs:
             mkdir -p "$HOME/tools" "$RUNNER_TEMP/ipsw-extract"
             curl -Ls https://micro.mamba.pm/api/micromamba/osx-64/latest | tar -xj -C "$HOME" bin/micromamba
             "$HOME/bin/micromamba" create -y -p "$HOME/tools" -c conda-forge \
-              llvm clang clangxx lld dtc nasm glslang bison shaderc spirv-tools unifdef
+              llvm clang clangxx lld dtc nasm glslang bison shaderc spirv-tools unifdef openssl
             echo "$HOME/tools/bin" >> "$GITHUB_PATH"
             curl -fsSL -o "$RUNNER_TEMP/ipsw.tar.gz" \
               https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz
@@ -143,6 +143,15 @@ jobs:
             install -m 0755 "$IPSW_BIN" "$HOME/tools/bin/ipsw"
             brew install mtools
             echo "$(brew --prefix mtools)/bin" >> "$GITHUB_PATH"
+            # Several build scripts locate llvm-objcopy/lld via `brew --prefix llvm`
+            # (which yields /usr/local/opt/... even when the formula is not installed).
+            # Point those Homebrew-style prefixes at the conda-forge toolchain.
+            sudo mkdir -p /usr/local/opt
+            sudo rm -rf /usr/local/opt/llvm /usr/local/opt/lld /usr/local/opt/bison /usr/local/opt/openssl@3
+            sudo ln -sfn "$HOME/tools/bin" /usr/local/opt/llvm
+            sudo ln -sfn "$HOME/tools/bin" /usr/local/opt/lld
+            sudo ln -sfn "$HOME/tools/bin" /usr/local/opt/bison
+            sudo ln -sfn "$HOME/tools" /usr/local/opt/openssl@3
           else
             brew install llvm lld mtools dtc nasm glslang bison shaderc spirv-tools blacktop/tap/ipsw
             echo "$(brew --prefix llvm)/bin" >> "$GITHUB_PATH"
